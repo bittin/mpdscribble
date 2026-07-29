@@ -148,6 +148,10 @@ public:
 		SetOption(CURLOPT_TIMEOUT, timeout.count());
 	}
 
+	void SetMaxFileSize(curl_off_t size) {
+		SetOption(CURLOPT_MAXFILESIZE_LARGE, size);
+	}
+
 	void SetHeaderFunction(size_t (*function)(char *buffer, size_t size,
 						  size_t nitems,
 						  void *userdata),
@@ -197,7 +201,7 @@ public:
 
 	template<typename T>
 	bool GetInfo(CURLINFO info, T value_r) const noexcept {
-		return ::curl_easy_getinfo(handle, info, value_r) == CURLE_OK;
+		return curl_easy_getinfo(handle, info, value_r) == CURLE_OK;
 	}
 
 	/**
@@ -218,7 +222,7 @@ public:
 	}
 
 	bool Unpause() noexcept {
-		return ::curl_easy_pause(handle, CURLPAUSE_CONT) == CURLE_OK;
+		return curl_easy_pause(handle, CURLPAUSE_CONT) == CURLE_OK;
 	}
 
 	CurlString Escape(const char *string, int length=0) const noexcept {

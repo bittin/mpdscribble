@@ -1,7 +1,13 @@
-mpdscribble 0.26 - not yet released
+mpdscribble 0.27 - not yet released
+
+mpdscribble 0.26 - (2026-06-26)
   * add ignore lists
   * require libfmt
-  * require Meson 0.56 or later
+  * require Meson 1.2 or later
+  * fix build with glibc 2.43
+  * fix build failure after CURL 8.19 API change
+  * support libfmt 12.2.0
+  * switch to C++23
 
 mpdscribble 0.25 - (2023-12-11)
   * fall back to "album artist" tag if there is no "artist" tag

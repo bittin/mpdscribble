@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright CM4all GmbH
-// author: Max Kellermann <mk@cm4all.com>
+// author: Max Kellermann <max.kellermann@ionos.com>
 
 #pragma once
 
 #include "Chrono.hxx"
 #include "TimerWheel.hxx"
 #include "Backend.hxx"
-#include "event/Features.h"
 #include "time/ClockCache.hxx"
 #include "util/IntrusiveList.hxx"
+#include "event/config.h"
 
 #ifndef NO_FINE_TIMER_EVENT
 #include "TimerList.hxx"
@@ -107,6 +107,11 @@ class EventLoop final
 #endif // HAVE_URING
 
 #ifdef HAVE_THREADED_EVENT_LOOP
+#if defined(USE_EVENTFD) && defined(HAVE_URING)
+	class UringWake;
+	std::unique_ptr<UringWake> uring_wake;
+#endif
+
 	/**
 	 * A reference to the thread that is currently inside Run().
 	 */
@@ -239,7 +244,7 @@ public:
 	 */
 	void InjectBreak() noexcept {
 		{
-			const std::scoped_lock lock{mutex};
+			const std::lock_guard lock{mutex};
 			quit_injected = true;
 		}
 
@@ -339,6 +344,7 @@ private:
 	void Wait(Event::Duration timeout) noexcept;
 
 #ifdef HAVE_THREADED_EVENT_LOOP
+	void OnWake() noexcept;
 	void OnSocketReady(unsigned flags) noexcept;
 #endif
 

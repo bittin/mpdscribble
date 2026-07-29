@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 // Copyright CM4all GmbH
-// author: Max Kellermann <mk@cm4all.com>
+// author: Max Kellermann <max.kellermann@ionos.com>
 
 #include "Loop.hxx"
 #include "DeferEvent.hxx"
@@ -8,6 +8,7 @@
 #include "util/ScopeExit.hxx"
 
 #ifdef HAVE_THREADED_EVENT_LOOP
+#include "thread/ScopeUnlock.hxx"
 #include "InjectEvent.hxx"
 #endif
 
@@ -16,6 +17,81 @@
 #include "io/uring/Operation.hxx"
 #include "io/uring/Queue.hxx"
 #endif
+
+#ifdef HAVE_URING
+
+class EventLoop::UringPoll final : Uring::Operation {
+	EventLoop &event_loop;
+
+public:
+	UringPoll(EventLoop &_event_loop) noexcept
+		:event_loop(_event_loop) {}
+
+	void Start() {
+		assert(!IsUringPending());
+		assert(event_loop.GetUring());
+
+		auto &queue = *event_loop.GetUring();
+
+		auto &s = queue.RequireSubmitEntry();
+		io_uring_prep_poll_multishot(&s, event_loop.poll_backend.GetFileDescriptor().Get(), EPOLLIN);
+		queue.Push(s, *this);
+	}
+
+private:
+	void OnUringCompletion(int res) noexcept override {
+		(void)res; // TODO
+
+		event_loop.epoll_ready = true;
+
+		if (!IsUringPending()) [[unlikely]]
+			/* for some reason, the kernel has stopped our
+			   poll operation (no IORING_CQE_F_MORE):
+			   restart the poll */
+			Start();
+	}
+};
+
+#if defined(HAVE_THREADED_EVENT_LOOP) && defined(USE_EVENTFD)
+
+#include <sys/eventfd.h>
+
+/**
+ * Read from the eventfd using io_uring and invoke
+ * EventLoop::OnWake().
+ */
+class EventLoop::UringWake final : Uring::Operation {
+	EventLoop &event_loop;
+
+	eventfd_t value;
+
+public:
+	explicit UringWake(EventLoop &_event_loop) noexcept
+		:event_loop(_event_loop) {}
+
+	void Start() {
+		assert(!IsUringPending());
+		assert(event_loop.GetUring());
+
+		auto &queue = *event_loop.GetUring();
+
+		auto &s = queue.RequireSubmitEntry();
+		io_uring_prep_read(&s, event_loop.wake_fd.GetSocket().Get(), &value, sizeof(value), 0);
+		queue.Push(s, *this);
+	}
+
+private:
+	void OnUringCompletion(int res) noexcept override {
+		if (res <= 0)
+			return;
+
+		Start();
+		event_loop.OnWake();
+	}
+};
+
+#endif // USE_EVENTFD
+#endif // HAVE_URING
 
 EventLoop::EventLoop(
 #ifdef HAVE_THREADED_EVENT_LOOP
@@ -40,6 +116,9 @@ EventLoop::~EventLoop() noexcept
 	/* if Run() was never called (maybe because startup failed and
 	   an exception is pending), we need to destruct the
 	   Uring::Manager here or else the assertions below fail */
+#if defined(HAVE_THREADED_EVENT_LOOP) && defined(USE_EVENTFD)
+	uring_wake.reset();
+#endif
 	uring_poll.reset();
 	uring.reset();
 #endif
@@ -61,36 +140,6 @@ EventLoop::SetVolatile() noexcept
 
 #ifdef HAVE_URING
 
-class EventLoop::UringPoll final : Uring::Operation {
-	EventLoop &event_loop;
-
-public:
-	UringPoll(EventLoop &_event_loop) noexcept
-		:event_loop(_event_loop) {}
-
-	void Start();
-
-private:
-	void OnUringCompletion(int res) noexcept override {
-		(void)res; // TODO
-
-		event_loop.epoll_ready = true;
-	}
-};
-
-inline void
-EventLoop::UringPoll::Start()
-{
-	assert(!IsUringPending());
-	assert(event_loop.GetUring());
-
-	auto &queue = *event_loop.GetUring();
-
-	auto &s = queue.RequireSubmitEntry();
-	io_uring_prep_poll_multishot(&s, event_loop.poll_backend.GetFileDescriptor().Get(), EPOLLIN);
-	queue.Push(s, *this);
-}
-
 void
 EventLoop::EnableUring(unsigned entries, unsigned flags)
 {
@@ -110,6 +159,9 @@ EventLoop::EnableUring(unsigned entries, struct io_uring_params &params)
 void
 EventLoop::DisableUring() noexcept
 {
+#if defined(HAVE_THREADED_EVENT_LOOP) && defined(USE_EVENTFD)
+	uring_wake.reset();
+#endif
 	uring_poll.reset();
 	uring.reset();
 }
@@ -304,8 +356,9 @@ ExportTimeoutKernelTimespec(Event::Duration timeout, struct __kernel_timespec &b
 		return nullptr;
 
 	if (timeout >= std::chrono::duration_cast<Event::Duration>(std::chrono::hours{24})) [[unlikely]] {
+		using tv_sec_t = std::decay_t<decltype(buffer.tv_sec)>;
 		buffer = {
-			.tv_sec = std::chrono::ceil<std::chrono::duration<__kernel_time64_t>>(timeout).count(),
+			.tv_sec = std::chrono::ceil<std::chrono::duration<tv_sec_t>>(timeout).count(),
 		};
 		return &buffer;
 	}
@@ -359,7 +412,12 @@ EventLoop::UringWait(Event::Duration timeout) noexcept
            io_uring_prep_poll_multishot() is edge-triggered, so we
            have to consume all events to rearm it */
 
-	if (!epoll_ready) {
+	if (epoll_ready)
+		/* don't wait for io_uring completions if epoll is
+		   still ready */
+		timeout = Event::Duration{0};
+
+	{
 		struct __kernel_timespec timeout_buffer;
 		auto *kernel_timeout = ExportTimeoutKernelTimespec(timeout, timeout_buffer);
 		Uring::Queue &uring_queue = *uring;
@@ -397,7 +455,15 @@ EventLoop::Run() noexcept
 	assert(alive || quit_injected);
 	assert(busy);
 
-	wake_event.Schedule(SocketEvent::READ);
+#if defined(USE_EVENTFD) && defined(HAVE_URING)
+	if (uring) {
+		if (!uring_wake) {
+			uring_wake = std::make_unique<UringWake>(*this);
+			uring_wake->Start();
+		}
+	} else
+#endif
+		wake_event.Schedule(SocketEvent::READ);
 #endif
 
 #ifdef HAVE_THREADED_EVENT_LOOP
@@ -432,7 +498,7 @@ EventLoop::Run() noexcept
 		/* try to handle DeferEvents without WakeFD
 		   overhead */
 		{
-			const std::scoped_lock lock{mutex};
+			const std::lock_guard lock{mutex};
 			HandleInject();
 #endif
 
@@ -460,7 +526,7 @@ EventLoop::Run() noexcept
 
 #ifdef HAVE_THREADED_EVENT_LOOP
 		{
-			const std::scoped_lock lock{mutex};
+			const std::lock_guard lock{mutex};
 			busy = true;
 		}
 #endif
@@ -492,7 +558,7 @@ EventLoop::AddInject(InjectEvent &d) noexcept
 	bool must_wake;
 
 	{
-		const std::scoped_lock lock{mutex};
+		const std::lock_guard lock{mutex};
 		if (d.IsPending())
 			return;
 
@@ -511,7 +577,7 @@ EventLoop::AddInject(InjectEvent &d) noexcept
 void
 EventLoop::RemoveInject(InjectEvent &d) noexcept
 {
-	const std::scoped_lock protect{mutex};
+	const std::lock_guard protect{mutex};
 
 	if (d.IsPending())
 		inject.erase(inject.iterator_to(d));
@@ -531,6 +597,18 @@ EventLoop::HandleInject() noexcept
 	}
 }
 
+inline void
+EventLoop::OnWake() noexcept
+{
+	if (quit_injected) {
+		Break();
+		return;
+	}
+
+	const std::lock_guard lock{mutex};
+	HandleInject();
+}
+
 void
 EventLoop::OnSocketReady([[maybe_unused]] unsigned flags) noexcept
 {
@@ -538,13 +616,7 @@ EventLoop::OnSocketReady([[maybe_unused]] unsigned flags) noexcept
 
 	wake_fd.Read();
 
-	if (quit_injected) {
-		Break();
-		return;
-	}
-
-	const std::scoped_lock lock{mutex};
-	HandleInject();
+	OnWake();
 }
 
 #endif
