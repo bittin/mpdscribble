@@ -3,19 +3,21 @@
 
 #pragma once
 
+#include "util/ByteSizes.hxx"
 #include "util/DynamicFifoBuffer.hxx"
 
 #include <cstddef>
 #include <span>
+#include <string_view>
 
 class Reader;
 
 class BufferedReader {
-	static constexpr std::size_t MAX_SIZE = 512 * 1024;
+	static constexpr std::size_t MAX_SIZE = 512_KiB;
 
 	Reader &reader;
 
-	DynamicFifoBuffer<std::byte> buffer;
+	DynamicFifoBuffer<std::byte> buffer{16_KiB};
 
 	bool eof = false;
 
@@ -23,7 +25,7 @@ class BufferedReader {
 
 public:
 	explicit BufferedReader(Reader &_reader) noexcept
-		:reader(_reader), buffer(16384) {}
+		:reader(_reader) {}
 
 	/**
 	 * Reset the internal state.  Should be called after rewinding
@@ -79,6 +81,12 @@ public:
 	}
 
 	char *ReadLine();
+
+	/**
+	 * Like ReadLine(), but return a std::string_view.  On end of
+	 * file, a zero-initialized std::string_view is returned.
+	 */
+	std::string_view ReadLineView();
 
 	unsigned GetLineNumber() const noexcept {
 		return line_number;

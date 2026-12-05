@@ -29,21 +29,7 @@ SocketEvent::Close() noexcept
 	if (!fd.IsDefined())
 		return;
 
-	/* closing the socket automatically unregisters it from epoll,
-	   so we can omit the epoll_ctl(EPOLL_CTL_DEL) call and save
-	   one system call */
-	if (std::exchange(scheduled_flags, 0) != 0) {
-#ifdef HAVE_THREADED_EVENT_LOOP
-		/* can't use this optimization in multi-threaded
-		   programs, because all file descriptors get
-		   duplicated in forked processes, leaving them
-		   registered in epoll, which could cause the parent
-		   to crash */
-		loop.RemoveFD(fd.Get(), *this);
-#else
-		loop.AbandonFD(*this);
-#endif
-	}
+	Cancel();
 	fd.Close();
 }
 
@@ -80,7 +66,12 @@ SocketEvent::Schedule(unsigned flags) noexcept
 	if (success)
 		scheduled_flags = flags;
 #ifdef USE_EPOLL
-	else if (errno == EBADF || errno == ENOENT)
+	else if (errno == EBADF || errno == ENOENT) {
+		if (scheduled_flags != 0 && flags != 0)
+			/* ModifyFD() has failed but has left us
+			   linked in the socket list */
+			unlink();
+
 		/* the socket was probably closed by somebody else
 		   (EBADF) or a new file descriptor with the same
 		   number was created but not registered already
@@ -93,6 +84,7 @@ SocketEvent::Schedule(unsigned flags) noexcept
 		   epoll_ctl() call above would then have succeeded,
 		   but broke the other thread's epoll registration */
 		scheduled_flags = 0;
+	}
 #endif
 
 	return success;

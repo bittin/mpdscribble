@@ -87,6 +87,15 @@ StringStartsWithIgnoreCase(std::string_view haystack, std::string_view needle) n
 					needle.data(), needle.size());
 }
 
+[[gnu::pure]]
+static inline bool
+StringEndsWithIgnoreCase(std::string_view haystack, std::string_view needle) noexcept
+{
+	return haystack.size() >= needle.size() &&
+		StringIsEqualIgnoreCase(haystack.substr(haystack.size() - needle.size()),
+					needle);
+}
+
 /**
  * Returns the portion of the string after a prefix.  If the string
  * does not begin with the specified prefix, this function returns
@@ -139,6 +148,17 @@ RemoveSuffix(std::basic_string_view<T> &haystack,
 	bool match = haystack.ends_with(needle);
 	if (match)
 		haystack.remove_suffix(needle.size());
+	return match;
+}
+
+template<typename T>
+constexpr bool
+SkipPrefixIgnoreCase(const T *&haystack,
+		     std::basic_string_view<T> needle) noexcept
+{
+	bool match = StringStartsWithIgnoreCase(haystack, needle);
+	if (match)
+		haystack += needle.size();
 	return match;
 }
 
